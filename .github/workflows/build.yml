@@ -1,0 +1,86 @@
+# Builds the sound decoder of Glyph Player (Dolby, DTS, TrueHD ...) for Android:
+#   Google's Media3 FFmpeg wrapper (Apache 2.0) + FFmpeg without its GPL parts (LGPL 2.1 or later).
+# Start it: Actions > Build sound decoder > Run workflow. The result is under Releases: jniLibs.zip
+name: Build sound decoder
+
+on: workflow_dispatch
+
+permissions:
+  contents: write   # to put the result under Releases
+
+env:
+  MEDIA3: "1.11.2"                                       # same as in modules/media3-player/android/build.gradle
+  FFMPEG: "573f2b81ebd97da81def2ba762e81b0328547004"     # branch release/6.0, the version Google recommends
+  NDK: "26.1.10909125"                                   # r26b, the version Google tests with
+  MIN_SDK: "24"                                          # same as minSdkVersion in app.json
+  DECODERS: "vorbis opus flac alac pcm_mulaw pcm_alaw mp3 amrnb amrwb aac ac3 eac3 dca mlp truehd"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Get Media3 and FFmpeg
+        run: |
+          git clone -q --depth 1 --branch "$MEDIA3" https://github.com/androidx/media media
+          SRC="$PWD/media/libraries/decoder_ffmpeg/src/main"
+          echo "SRC=$SRC" >> "$GITHUB_ENV"
+          git init -q "$SRC/jni/ffmpeg"
+          git -C "$SRC/jni/ffmpeg" fetch -q --depth 1 https://github.com/FFmpeg/FFmpeg "$FFMPEG"
+          git -C "$SRC/jni/ffmpeg" checkout -q FETCH_HEAD
+
+      - name: Get the Android compiler
+        run: |
+          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK" > /dev/null
+          test -f "$ANDROID_HOME/ndk/$NDK/build/cmake/android.toolchain.cmake"
+          echo "NDK_PATH=$ANDROID_HOME/ndk/$NDK" >> "$GITHUB_ENV"
+
+      - name: Build FFmpeg
+        run: bash "$SRC/jni/build_ffmpeg.sh" "$SRC" "$NDK_PATH" linux-x86_64 "$MIN_SDK" $DECODERS
+
+      - name: Build the decoder
+        run: |
+          for ABI in arm64-v8a armeabi-v7a x86 x86_64; do
+            cmake -S "$SRC/jni" -B "build/$ABI" \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="$ABI" -DANDROID_PLATFORM="android-$MIN_SDK" -DANDROID_STL=c++_static \
+              -DCMAKE_BUILD_TYPE=Release -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
+            cmake --build "build/$ABI"
+            mkdir -p "out/jniLibs/$ABI"
+            "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded \
+              -o "out/jniLibs/$ABI/libffmpegJNI.so" "build/$ABI/libffmpegJNI.so"
+          done
+
+      - name: Check the result
+        run: |
+          grep -q "define CONFIG_GPL 0" "$SRC/jni/ffmpeg/config.h"
+          grep -q "define CONFIG_NONFREE 0" "$SRC/jni/ffmpeg/config.h"
+          for D in $DECODERS; do
+            NAME=$(echo "$D" | tr a-z A-Z)
+            grep -q "define CONFIG_${NAME}_DECODER 1" "$SRC/jni/ffmpeg/config_components.h" || { echo "decoder missing: $D"; exit 1; }
+          done
+          for ABI in arm64-v8a armeabi-v7a x86 x86_64; do
+            SO="out/jniLibs/$ABI/libffmpegJNI.so"
+            READ="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+            "$READ" --dyn-syms "$SO" | grep -q JNI_OnLoad
+            # Google Play wants 16 KB pages for 64-bit phones
+            if "$READ" -lW "$SO" | awk '$1=="LOAD"{print $NF}' | grep -qv 0x4000; then echo "wrong page size: $ABI"; exit 1; fi
+          done
+          ls -l out/jniLibs/*
+
+      - name: Put it under Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd out && zip -qr ../jniLibs.zip jniLibs)
+          git -C "$SRC/jni/ffmpeg" archive --format=tar.gz --prefix=ffmpeg/ -o "$PWD/ffmpeg-source.tar.gz" HEAD
+          tar -czf decoder-source.tar.gz -C "$SRC" jni/ffmpeg_jni.cc jni/CMakeLists.txt jni/build_ffmpeg.sh
+          cp "$SRC/jni/ffmpeg/COPYING.LGPLv2.1" .
+          printf '%s\n' \
+            "Sound decoder for Glyph Player. Unzip jniLibs.zip into modules/media3-player/android/src/main/" "" \
+            "This software uses libraries from the FFmpeg project under the LGPLv2.1." \
+            "ffmpeg-source.tar.gz is the exact FFmpeg source used ($FFMPEG), unchanged." \
+            "decoder-source.tar.gz is the Media3 $MEDIA3 wrapper (Apache 2.0)." \
+            "Built with .github/workflows/build.yml in this repository." > notes.md
+          gh release create "decoder-$MEDIA3-$GITHUB_RUN_NUMBER" -R "$GITHUB_REPOSITORY" --title "Sound decoder $MEDIA3" --notes-file notes.md \
+            jniLibs.zip ffmpeg-source.tar.gz decoder-source.tar.gz COPYING.LGPLv2.1
