@@ -1,4 +1,4 @@
-# Builds the sound decoder of Glyph Player (Dolby, DTS, TrueHD ...) for Android:
+# Builds the sound decoder of Glyph Player (Dolby, DTS, TrueHD ...) for Android, and the small pictures while seeking:
 #   Google's Media3 FFmpeg wrapper (Apache 2.0) + FFmpeg without its GPL parts (LGPL 2.1 or later).
 # Start it: Actions > Build sound decoder > Run workflow. The result is under Releases: jniLibs.zip
 name: Build sound decoder
@@ -13,7 +13,7 @@ env:
   FFMPEG: "573f2b81ebd97da81def2ba762e81b0328547004"     # branch release/6.0, the version Google recommends
   NDK: "26.1.10909125"                                   # r26b, the version Google tests with
   MIN_SDK: "24"                                          # same as minSdkVersion in app.json
-  DECODERS: "vorbis opus flac alac pcm_mulaw pcm_alaw mp3 amrnb amrwb aac ac3 eac3 dca mlp truehd"
+  DECODERS: "vorbis opus flac alac pcm_mulaw pcm_alaw mp3 amrnb amrwb aac ac3 eac3 dca mlp truehd hevc h264 vp9"
 
 jobs:
   build:
@@ -28,6 +28,107 @@ jobs:
           git init -q "$SRC/jni/ffmpeg"
           git -C "$SRC/jni/ffmpeg" fetch -q --depth 1 https://github.com/FFmpeg/FFmpeg "$FFMPEG"
           git -C "$SRC/jni/ffmpeg" checkout -q FETCH_HEAD
+
+      - name: Add the part that makes small pictures
+        run: |
+          cat > "$SRC/jni/glyph_frame.c" <<'END_OF_C'
+          // Glyph Player: decodes ONE key frame in software and returns it small (for the pictures while seeking).
+          // Android's own software decoder cannot do 10-bit HEVC. Licence of this file: Apache 2.0
+          #include <jni.h>
+          #include <string.h>
+          #include <libavcodec/avcodec.h>
+          #include <libavutil/pixdesc.h>
+
+          static int min_i(int a, int b) { return a < b ? a : b; }
+          static int max_i(int a, int b) { return a > b ? a : b; }
+
+          // one value on the 8-bit scale, times 256
+          static int value(const AVFrame *f, int plane, int x, int y, int bits) {
+            const uint8_t *row = f->data[plane] + (ptrdiff_t)y * f->linesize[plane];
+            return bits > 8 ? ((const uint16_t *)row)[x] << (16 - bits) : row[x] << 8;
+          }
+
+          // out: width * height values of Y, then U, then V. info: width, height, standard, full range, transfer (MediaFormat numbers)
+          JNIEXPORT jint JNICALL Java_expo_modules_videotools_FrameDecoder_decode(
+              JNIEnv *env, jclass type, jstring codec_name, jbyteArray extra, jobject sample, jint size, jint max_width,
+              jcharArray out, jintArray info) {
+            int err = AVERROR(ENOMEM);
+            AVCodecContext *c = NULL;
+            AVPacket *packet = NULL;
+            AVFrame *f = NULL;
+            jchar *px = NULL;
+
+            const char *name = (*env)->GetStringUTFChars(env, codec_name, NULL);
+            if (!name) return err;
+            const AVCodec *codec = avcodec_find_decoder_by_name(name);
+            (*env)->ReleaseStringUTFChars(env, codec_name, name);
+            if (!codec) return AVERROR_DECODER_NOT_FOUND;
+            const uint8_t *data = (*env)->GetDirectBufferAddress(env, sample);
+            if (!data || size <= 0) return AVERROR(EINVAL);
+
+            if (!(c = avcodec_alloc_context3(codec)) || !(packet = av_packet_alloc()) || !(f = av_frame_alloc())) goto end;
+            int extra_size = extra ? (*env)->GetArrayLength(env, extra) : 0;
+            if (extra_size > 0) {
+              if (!(c->extradata = av_mallocz(extra_size + AV_INPUT_BUFFER_PADDING_SIZE))) goto end;
+              (*env)->GetByteArrayRegion(env, extra, 0, extra_size, (jbyte *)c->extradata);
+              c->extradata_size = extra_size;
+            }
+            c->thread_count = 4;
+            c->thread_type = FF_THREAD_SLICE;              // frame threads would hold the picture back
+            c->skip_loop_filter = AVDISCARD_ALL;           // not visible in a small picture, saves time
+            c->flags2 |= AV_CODEC_FLAG2_FAST;
+            if ((err = avcodec_open2(c, codec, NULL)) < 0) goto end;
+            if ((err = av_new_packet(packet, size)) < 0) goto end;
+            memcpy(packet->data, data, size);
+            packet->flags |= AV_PKT_FLAG_KEY;
+            if ((err = avcodec_send_packet(c, packet)) < 0) goto end;
+            avcodec_send_packet(c, NULL);                  // "that was all": the picture comes out at once
+            if ((err = avcodec_receive_frame(c, f)) < 0) goto end;
+
+            const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f->format);
+            if (!d || d->nb_components < 3 || (d->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_BE)) ||
+                !(d->flags & AV_PIX_FMT_FLAG_PLANAR) || d->comp[1].plane != 1 || d->comp[2].plane != 2) {
+              err = AVERROR_PATCHWELCOME;
+              goto end;
+            }
+            int bits = d->comp[0].depth;
+            int w = min_i(max_width, f->width);
+            int h = max_i(1, (int)((int64_t)w * f->height / f->width));
+            if (w <= 0 || (int64_t)w * h * 3 > (*env)->GetArrayLength(env, out)) { err = AVERROR(EINVAL); goto end; }
+            if (!(px = av_malloc_array((size_t)w * h * 3, sizeof(jchar)))) { err = AVERROR(ENOMEM); goto end; }
+            int qx = max_i(1, f->width / w / 4), qy = max_i(1, f->height / h / 4);
+            for (int j = 0; j < h; j++) {
+              int cy = (int)((2LL * j + 1) * f->height / (2 * h));
+              int y1 = max_i(0, cy - qy), y2 = min_i(f->height - 1, cy + qy);
+              for (int i = 0; i < w; i++) {
+                int cx = (int)((2LL * i + 1) * f->width / (2 * w));
+                int x1 = max_i(0, cx - qx), x2 = min_i(f->width - 1, cx + qx);
+                int at = j * w + i;
+                px[at] = (value(f, 0, x1, y1, bits) + value(f, 0, x2, y1, bits) + value(f, 0, x1, y2, bits) + value(f, 0, x2, y2, bits)) / 4;
+                px[at + w * h] = value(f, 1, cx >> d->log2_chroma_w, cy >> d->log2_chroma_h, bits);
+                px[at + 2 * w * h] = value(f, 2, cx >> d->log2_chroma_w, cy >> d->log2_chroma_h, bits);
+              }
+            }
+            (*env)->SetCharArrayRegion(env, out, 0, w * h * 3, px);
+            jint about[5] = {
+                w, h,
+                f->colorspace == AVCOL_SPC_BT2020_NCL || f->colorspace == AVCOL_SPC_BT2020_CL ? 6
+                    : f->colorspace == AVCOL_SPC_BT470BG || f->colorspace == AVCOL_SPC_SMPTE170M ? 4 : 1,
+                f->color_range == AVCOL_RANGE_JPEG,
+                f->color_trc == AVCOL_TRC_SMPTE2084 ? 6 : f->color_trc == AVCOL_TRC_ARIB_STD_B67 ? 7 : 3,
+            };
+            (*env)->SetIntArrayRegion(env, info, 0, 5, about);
+            err = 0;
+          end:
+            av_free(px);
+            av_frame_free(&f);
+            av_packet_free(&packet);
+            avcodec_free_context(&c);
+            return err;
+          }
+          END_OF_C
+          sed -i 's/^\( *\)ffmpeg_jni.cc)/\1ffmpeg_jni.cc glyph_frame.c)/' "$SRC/jni/CMakeLists.txt"
+          grep -q "glyph_frame.c" "$SRC/jni/CMakeLists.txt"
 
       - name: Get the Android compiler
         run: |
@@ -62,7 +163,8 @@ jobs:
           for ABI in arm64-v8a armeabi-v7a x86 x86_64; do
             SO="out/jniLibs/$ABI/libffmpegJNI.so"
             READ="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-            "$READ" --dyn-syms "$SO" | grep -q JNI_OnLoad
+            "$READ" --dyn-syms -W "$SO" | grep -q JNI_OnLoad
+            "$READ" --dyn-syms -W "$SO" | grep -q Java_expo_modules_videotools_FrameDecoder_decode
             # Google Play wants 16 KB pages for 64-bit phones
             if "$READ" -lW "$SO" | awk '$1=="LOAD"{print $NF}' | grep -qv 0x4000; then echo "wrong page size: $ABI"; exit 1; fi
           done
@@ -74,13 +176,13 @@ jobs:
         run: |
           (cd out && zip -qr ../jniLibs.zip jniLibs)
           git -C "$SRC/jni/ffmpeg" archive --format=tar.gz --prefix=ffmpeg/ -o "$PWD/ffmpeg-source.tar.gz" HEAD
-          tar -czf decoder-source.tar.gz -C "$SRC" jni/ffmpeg_jni.cc jni/CMakeLists.txt jni/build_ffmpeg.sh
+          tar -czf decoder-source.tar.gz -C "$SRC" jni/ffmpeg_jni.cc jni/glyph_frame.c jni/CMakeLists.txt jni/build_ffmpeg.sh
           cp "$SRC/jni/ffmpeg/COPYING.LGPLv2.1" .
           printf '%s\n' \
             "Sound decoder for Glyph Player. Unzip jniLibs.zip into modules/media3-player/android/src/main/" "" \
             "This software uses libraries from the FFmpeg project under the LGPLv2.1." \
             "ffmpeg-source.tar.gz is the exact FFmpeg source used ($FFMPEG), unchanged." \
-            "decoder-source.tar.gz is the Media3 $MEDIA3 wrapper (Apache 2.0)." \
+            "decoder-source.tar.gz is the Media3 $MEDIA3 wrapper and glyph_frame.c (both Apache 2.0)." \
             "Built with .github/workflows/build.yml in this repository." > notes.md
           gh release create "decoder-$MEDIA3-$GITHUB_RUN_NUMBER" -R "$GITHUB_REPOSITORY" --title "Sound decoder $MEDIA3" --notes-file notes.md \
             jniLibs.zip ffmpeg-source.tar.gz decoder-source.tar.gz COPYING.LGPLv2.1
